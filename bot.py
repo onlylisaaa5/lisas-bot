@@ -12,7 +12,8 @@ bot = commands.Bot(command_prefix="L!", intents=intents)
 
 # Ticket configuration
 TICKET_CATEGORY_ID = 1508180911362015303
-SUPPORT_ROLE_ID = 1508725773802934344
+MM_PANEL_ROLE_IDS = [1508725773802934344, 1508183416565141728]
+SUPPORT_PANEL_ROLE_IDS = [1508725773802934344, 1508987494975143977]
 TICKET_OWNER_ID = 1508183416565141728
 TRANSCRIPT_CHANNEL_ID = 1508180908224544851
 
@@ -55,6 +56,28 @@ auto_responses = load_responses()
 reaction_roles = load_reaction_roles()
 sticky_messages = load_sticky_messages()
 
+async def build_role_mention_text(guild: discord.Guild, role_ids: list[int]) -> tuple[str, list[discord.Role]]:
+    mention_text = []
+    restored_roles = []
+    bot_member = guild.me
+
+    for role_id in role_ids:
+        role = guild.get_role(role_id)
+        if not role:
+            continue
+
+        if not role.mentionable:
+            try:
+                if bot_member and bot_member.guild_permissions.manage_roles and role.position < bot_member.top_role.position:
+                    await role.edit(mentionable=True, reason="Temporary mention for ticket ping")
+                    restored_roles.append(role)
+            except Exception:
+                pass
+
+        mention_text.append(role.mention)
+
+    return " ".join(mention_text), restored_roles
+
 class MMTradeModal(discord.ui.Modal, title="Request MM"):
     your_side = discord.ui.TextInput(label="What's your side of the trade?", style=discord.TextStyle.short)
     their_side = discord.ui.TextInput(label="What's their side of the trade?", style=discord.TextStyle.short)
@@ -89,11 +112,11 @@ class MMTradeModal(discord.ui.Modal, title="Request MM"):
         if other_user:
             overwrites[other_user] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
         
-        # Add support role
-        if SUPPORT_ROLE_ID:
-            support_role = guild.get_role(SUPPORT_ROLE_ID)
-            if support_role:
-                overwrites[support_role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+        # Add MM panel roles only
+        for role_id in MM_PANEL_ROLE_IDS:
+            role = guild.get_role(role_id)
+            if role:
+                overwrites[role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
         
         ticket_channel = await guild.create_text_channel(
             ticket_name,
@@ -112,11 +135,16 @@ class MMTradeModal(discord.ui.Modal, title="Request MM"):
         embed.add_field(name="Tip", value=self.tip.value if self.tip.value else "No tip", inline=False)
         embed.add_field(name="Requested By", value=interaction.user.mention, inline=False)
         
-        mention = f"<@{interaction.user.id}>"
-        if TICKET_OWNER_ID:
-            mention += f" <@{TICKET_OWNER_ID}>"
+        mention, restored_roles = await build_role_mention_text(guild, MM_PANEL_ROLE_IDS)
+        mention = f"<@1332020023870619841> {mention}"
+        allowed_mentions = discord.AllowedMentions(roles=True, users=True, everyone=False)
         
-        await ticket_channel.send(mention, embed=embed, view=CloseButtons())
+        await ticket_channel.send(mention, embed=embed, view=CloseButtons(), allowed_mentions=allowed_mentions)
+        for role in restored_roles:
+            try:
+                await role.edit(mentionable=False, reason="Restore mentionable after ticket ping")
+            except Exception:
+                pass
         await interaction.response.send_message(f"✅ MM request created: {ticket_channel.mention}", ephemeral=True)
 
 class ProblemModal(discord.ui.Modal, title="Support Request"):
@@ -134,10 +162,11 @@ class ProblemModal(discord.ui.Modal, title="Support Request"):
             interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
         }
         
-        if SUPPORT_ROLE_ID:
-            support_role = guild.get_role(SUPPORT_ROLE_ID)
-            if support_role:
-                overwrites[support_role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+        # Add support panel roles only
+        for role_id in SUPPORT_PANEL_ROLE_IDS:
+            role = guild.get_role(role_id)
+            if role:
+                overwrites[role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
         
         ticket_channel = await guild.create_text_channel(
             ticket_name,
@@ -154,11 +183,16 @@ class ProblemModal(discord.ui.Modal, title="Support Request"):
         embed.add_field(name="Problem", value=self.problem.value, inline=False)
         embed.add_field(name="Reported By", value=interaction.user.mention, inline=False)
         
-        mention = f"<@{interaction.user.id}>"
-        if TICKET_OWNER_ID:
-            mention += f" <@{TICKET_OWNER_ID}>"
+        mention, restored_roles = await build_role_mention_text(guild, SUPPORT_PANEL_ROLE_IDS)
+        mention = f"<@1332020023870619841> {mention}"
+        allowed_mentions = discord.AllowedMentions(roles=True, users=True, everyone=False)
         
-        await ticket_channel.send(mention, embed=embed, view=CloseButtons())
+        await ticket_channel.send(mention, embed=embed, view=CloseButtons(), allowed_mentions=allowed_mentions)
+        for role in restored_roles:
+            try:
+                await role.edit(mentionable=False, reason="Restore mentionable after ticket ping")
+            except Exception:
+                pass
         await interaction.response.send_message(f"✅ Support ticket created: {ticket_channel.mention}", ephemeral=True)
 
 class TicketSelect(discord.ui.Select):
@@ -194,33 +228,18 @@ class CloseButtons(discord.ui.View):
         async for message in interaction.channel.history(limit=None, oldest_first=True):
             messages.append(message)
         
-        # Create transcript embed
-        transcript_embed = discord.Embed(
-            title=f"Ticket Transcript: {interaction.channel.name}",
-            color=discord.Color.purple(),
-            timestamp=datetime.now()
-        )
-        
         transcript_text = ""
         for msg in messages:
             if not msg.author.bot or msg.author.id == interaction.client.user.id:
                 timestamp = msg.created_at.strftime("%Y-%m-%d %H:%M:%S")
                 transcript_text += f"[{timestamp}] {msg.author.name}: {msg.content}\n"
         
-        # If transcript is too long, split it
-        if len(transcript_text) > 4096:
-            # Send as file instead
-            transcript_embed.description = "Transcript saved (see file)"
-            transcript_channel = interaction.guild.get_channel(TRANSCRIPT_CHANNEL_ID)
-            if transcript_channel:
-                with open("transcript.txt", "w", encoding="utf-8") as f:
-                    f.write(transcript_text)
-                await transcript_channel.send(embed=transcript_embed, file=discord.File("transcript.txt", filename=f"{interaction.channel.name}_transcript.txt"))
-        else:
-            transcript_embed.add_field(name="Messages", value=transcript_text if transcript_text else "No messages", inline=False)
-            transcript_channel = interaction.guild.get_channel(TRANSCRIPT_CHANNEL_ID)
-            if transcript_channel:
-                await transcript_channel.send(embed=transcript_embed)
+        transcript_channel = interaction.guild.get_channel(TRANSCRIPT_CHANNEL_ID)
+        if transcript_channel:
+            transcript_filename = f"{interaction.channel.name}_transcript_{int(datetime.now().timestamp())}.txt"
+            with open(transcript_filename, "w", encoding="utf-8") as f:
+                f.write(transcript_text if transcript_text else "No messages")
+            await transcript_channel.send(content=f"Transcript for {interaction.channel.name}", file=discord.File(transcript_filename, filename=transcript_filename))
         
         # Delete the channel
         await interaction.channel.delete()
